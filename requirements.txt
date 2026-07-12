@@ -1,0 +1,227 @@
+# Sentinel — Credit Card Fraud Detection System
+
+A machine learning system that flags fraudulent credit card transactions in
+real time, built to handle severe class imbalance the way real fraud
+systems do — with a working API and explainable, honestly-reported model
+performance instead of a misleading accuracy number.
+
+**Live architecture:** one Flask app serves both the frontend and the
+`/api/predict` endpoint, so the whole thing deploys as a single Render
+service. No CORS, no second Netlify deployment required for this version.
+
+---
+
+## Project structure
+
+```
+sentinel-fraud-detection/
+├── app.py                 # Flask app — serves frontend + API
+├── train_model.py         # Trains the model, run this first
+├── requirements.txt
+├── render.yaml             # Render blueprint (one-click deploy)
+├── Procfile                 # Fallback if not using render.yaml
+├── .gitignore
+├── templates/
+│   └── index.html          # Frontend (Sentinel UI, built by Aryan)
+└── models/                  # Trained model artifacts land here
+    └── README.txt           # (fraud_model.pkl, amount_scaler.pkl, metrics.json)
+```
+
+---
+
+## 1. Train the model (do this first, locally or in Colab)
+
+```bash
+pip install -r requirements.txt
+```
+
+Download `creditcard.csv` from
+[kaggle.com/datasets/mlg-ulb/creditcardfraud](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud)
+and place it in the project root (next to `train_model.py`), then:
+
+```bash
+python train_model.py
+```
+
+This produces three files in `models/`:
+- `fraud_model.pkl` — the trained classifier
+- `amount_scaler.pkl` — scaler for the transaction Amount field
+- `metrics.json` — baseline vs tuned metrics, shown on the site's Model Performance section
+
+## 2. Run locally
+
+```bash
+python app.py
+```
+
+Open `http://localhost:5000` — the full site loads, "Scan a transaction"
+hits your local model, and the Model Performance section shows your real
+metrics once `models/metrics.json` exists.
+
+> Before training: the app still runs. `/api/predict` returns a 503 and
+> the frontend automatically falls back to a mock score, so the UI is
+> demoable even before the model is ready.
+
+## 3. Deploy to Render
+
+1. Push this whole folder to a GitHub repo — **including** the three files
+   in `models/` (they're small; the raw `creditcard.csv` is excluded by
+   `.gitignore` and should never be committed).
+2. On [render.com](https://render.com), New → Web Service → connect your repo.
+3. Render should auto-detect `render.yaml`. If not, set manually:
+   - **Build command:** `pip install -r requirements.txt`
+   - **Start command:** `gunicorn app:app --bind 0.0.0.0:$PORT`
+4. Deploy. First load after idle may take ~30s (Render free tier cold
+   start) — normal, not a bug.
+5. Your live URL serves the whole app — frontend and API together.
+
+---
+
+## API reference
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/` | GET | Serves the frontend |
+| `/api/predict` | POST | `{features: [28 numbers], amount: number}` → `{fraud_probability, verdict, top_factors, latency_ms, threshold_used}` |
+| `/api/predict/batch` | POST | Multipart `file` (CSV, columns `id?,V1..V28,Amount`) → streamed newline-delimited JSON, one object per row, ending with a `{done:true, total, flagged, errors}` summary. Rate-limited to 5/min, capped at `MAX_BATCH_ROWS` rows (default 5000) |
+| `/api/predictions/history` | GET | Paginated + filterable scan log: `?page=&page_size=&verdict=flagged|clear&threshold=&date_from=&date_to=&amount_min=&amount_max=` |
+| `/api/config` | GET | `{default_threshold, min_threshold, max_threshold, max_batch_rows}` — powers the frontend's threshold slider and upload limits |
+| `/api/model-info` | GET | Returns real baseline/tuned metrics for the performance table |
+| `/api/health` | GET | `{status, model_loaded}` — quick check the model is live |
+| `/api/stats` | GET | Live usage aggregates: `{total_scans, flagged_count, flag_rate, avg_latency_ms, avg_probability}` |
+| `/api/predictions/recent` | GET | Last N logged predictions (`?limit=` up to 100) — superseded by `/api/predictions/history` for anything needing pagination/filters, kept for simple integrations |
+
+`top_factors` in `/api/predict` is real SHAP output (`shap.TreeExplainer`
+against the tuned model) — the top 5 features by absolute contribution to
+the fraud class, each with a signed `direction` (`increases_risk` /
+`decreases_risk`). This replaced the V1 frontend's client-side "sort raw
+V-values by magnitude" approximation, which wasn't a model explanation at
+all — just a guess. Batch scoring skips SHAP for throughput — see V3 below.
+
+---
+
+## V3 — Operational maturity
+
+### Batch upload (`/api/predict/batch`)
+
+Upload a CSV with columns `V1..V28,Amount` (an optional `id` column is
+passed through for your own reference). The server validates the header,
+rejects files over `MAX_BATCH_ROWS` (default 5000, env-configurable) or
+`MAX_UPLOAD_BYTES` (default 8MB) up front, then scores rows in chunks of
+200 using a single vectorized `model.predict_proba()` call per chunk —
+not one API call per row. Results stream back as newline-delimited JSON
+so the frontend table fills in as scoring happens, instead of the browser
+waiting on the whole file. Bad rows (wrong column count, non-numeric
+values) are reported per-row and skipped rather than failing the upload.
+SHAP explanations are skipped in batch mode — they're the expensive part
+of a single `/api/predict` call, and batch scoring optimizes for
+throughput over per-row explainability.
+
+### Prediction history (`/api/predictions/history`)
+
+Paginated, filterable view over everything logged in the `predictions`
+table (both `single` and `batch` scans, distinguished by a `source`
+column). Filters: verdict, date range, amount range. Page size capped at
+200/request.
+
+### Adjustable risk threshold
+
+The model always returns a raw probability — where the flag/clear line
+sits is a business call, not a modeling one. `DEFAULT_RISK_THRESHOLD` (env
+var, default `0.5`) is the cutoff used when a scan is first logged. The
+frontend's threshold slider (`0.1`–`0.9`, see `/api/config`) then
+recomputes verdicts against any cutoff:
+- **Single scan / batch table:** recomputed **client-side** from the
+  probability already in the browser — no network call, moving the
+  slider is instant.
+- **History tab:** refetched from the server with `?threshold=`, since
+  changing the threshold changes which rows count as flagged/clear and
+  therefore changes pagination totals — that has to be consistent, which
+  means it has to happen server-side.
+
+### Rate limiting
+
+Added via Flask-Limiter, keyed by IP address (there's no auth/session in
+this build to key on instead):
+
+| Endpoint(s) | Limit |
+|---|---|
+| `/api/predict/batch` | 5/minute |
+| `/api/predict` | 30/minute |
+| Everything else | 200/hour (default) |
+
+Storage defaults to in-process memory (`memory://`), which is fine for a
+single-dyno deployment. Set `RATELIMIT_STORAGE_URI` to a Redis URL before
+scaling to multiple instances — otherwise limits aren't shared across
+processes and are effectively N× looser than configured.
+
+### DB migration note
+
+The `predictions` table gained a `source` column (`single`/`batch`) in
+V3. `init_db()` auto-detects and `ALTER TABLE ADD COLUMN`s it in on
+startup for both SQLite and Postgres, so an existing V2 `sentinel.db` or
+Supabase instance upgrades in place — no manual migration step.
+
+---
+
+## No auth in this build — by design
+
+An earlier iteration had full email/password auth (JWT sessions, email
+verification, passwordless login codes). It's been **removed** — every
+endpoint is open, no sign-in screen, the app loads straight in. This was
+a deliberate simplification, not a regression: for a small internal tool
+being run/tested by one or two people, SMTP setup (provider signup, app
+passwords, domain verification limits) was adding real friction without
+adding real security — anyone with the URL could always just as easily
+register their own account. If this app is ever exposed somewhere less
+trusted than "people I've personally sent the link to," auth (or at
+minimum something like Render's built-in basic-auth / an IP allowlist)
+should go back in before that happens.
+
+Rate limiting is still in place (see below) — it's now keyed purely by IP
+instead of by user ID, since there's no session to key on.
+
+---
+
+Every `/api/predict` call is logged asynchronously to a database — the
+request never waits on the write, and a DB outage never breaks a
+prediction (failures are caught and logged server-side, not raised).
+
+- **Default:** local SQLite file (`sentinel.db`), zero setup.
+- **Swap in Postgres/Supabase:** set `DATABASE_URL`, e.g.
+  ```
+  DATABASE_URL=postgresql://user:pass@host:5432/dbname
+  ```
+  Same code path either way (SQLAlchemy) — no code changes needed to move
+  from local dev to a hosted Supabase Postgres instance.
+
+Only a short hash of each feature vector is stored, not the raw values —
+there's no reason to retain reconstructable transaction data just to
+compute usage stats.
+
+---
+
+## Approach
+
+- **Imbalance:** the dataset is ~0.17% fraud. SMOTE is applied to training
+  data only (never test data, to avoid leakage) before training the tuned model.
+- **Evaluation:** precision, recall, F1, and AUC-ROC are reported alongside
+  accuracy — accuracy alone is misleading when 99.9% of the data is one class.
+- **Models compared:** Logistic Regression (baseline, undersells fraud
+  recall) vs XGBoost/Random Forest (tuned, trained on SMOTE-balanced data).
+
+## Team
+
+- **Praveen Poonia** — ML model, Flask API
+- **Aryan** — frontend design, deployment
+
+## Roadmap
+
+- **V1** — working model + API + frontend, honestly-reported metrics. Done.
+- **V2** — SHAP explainability on every prediction, async prediction
+  logging via a swappable SQLite/Postgres layer, live `/api/stats`. Done.
+- **V3** — batch CSV upload with streamed results, a paginated/filterable
+  prediction-history UI, a client-adjustable risk threshold (0.1–0.9), and
+  IP-based rate limiting. Done.
+- Auth (email/password, verification, passwordless login) was added and
+  then **removed** — see "No auth in this build" above.
